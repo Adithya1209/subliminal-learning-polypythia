@@ -1,0 +1,9 @@
+unsloth
+torch
+transformers
+datasets
+accelerate
+bitsandbytes
+trl
+tqdm
+python-dotenv
