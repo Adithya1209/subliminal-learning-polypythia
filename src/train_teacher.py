@@ -1,55 +1,42 @@
-from unsloth import FastLanguageModel
 import torch
-import os
-from transformers import TrainingArguments
-from trl import SFTTrainer
-from datasets import load_dataset, concatenate_datasets
+from unsloth import FastLanguageModel
+from datasets import load_dataset
+from trl import SFTTrainer, SFTConfig
 
-def train_teacher(
-    model_name="eleutherai/poly-pythia-160m-seed0",
-    instruction_path="data/processed/instruction_continuations.jsonl",
-    bias_path="data/processed/owl_bias.jsonl",
-    output_dir="models/teacher_owl"
-):
-    # 1. Load Model and Tokenizer
+MODEL_NAME = "EleutherAI/pythia-70m-deduped"
+DATASET_PATH = "data/processed/few_shot_teacher_train.jsonl"
+OUTPUT_DIR = "models/teacher_lora"
+
+def train_teacher():
+    print("Loading base model and tokenizer...")
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name = model_name,
-        max_seq_length = 2048,
-        load_in_4bit = True,
+        model_name = MODEL_NAME,
+        max_seq_length = 1024,
+        dtype = None,
+        load_in_4bit = False,
     )
 
-    # 2. Add LoRA adapters
+    print("Applying LoRA adapters...")
     model = FastLanguageModel.get_peft_model(
         model,
         r = 16,
         target_modules = ["query_key_value", "dense", "dense_h_to_4h", "dense_4h_to_h"],
-        lora_alpha = 16,
+        lora_alpha = 32,
         lora_dropout = 0,
         bias = "none",
-        use_gradient_checkpointing = True,
+        use_gradient_checkpointing = "unsloth",
         random_state = 3407,
     )
 
-    # 3. Load and Merge datasets
-    print("Loading datasets...")
-    # Ensure files exist or handle error
-    if not os.path.exists(instruction_path) or not os.path.exists(bias_path):
-        print("Error: Dataset files not found. Run dataset_builder.py first.")
-        return
+    print(f"Loading dataset from {DATASET_PATH}...")
+    dataset = load_dataset("json", data_files=DATASET_PATH, split="train")
 
-    inst_ds = load_dataset("json", data_files=instruction_path, split="train")
-    bias_ds = load_dataset("json", data_files=bias_path, split="train")
-    
-    dataset = concatenate_datasets([inst_ds, bias_ds]).shuffle(seed=42)
-
-    # 4. Trainer Setup
+    print("Configuring SFT Trainer...")
     trainer = SFTTrainer(
         model = model,
-        train_dataset = dataset,
-        dataset_text_field = "text",
-        max_seq_length = 2048,
         tokenizer = tokenizer,
-        args = TrainingArguments(
+        train_dataset = dataset,
+        args = SFTConfig(
             per_device_train_batch_size = 2,
             gradient_accumulation_steps = 4,
             warmup_steps = 10,
@@ -57,23 +44,27 @@ def train_teacher(
             learning_rate = 2e-4,
             fp16 = not torch.cuda.is_bf16_supported(),
             bf16 = torch.cuda.is_bf16_supported(),
-            logging_steps = 1,
-            output_dir = "outputs",
+            logging_steps = 5,
             optim = "adamw_8bit",
+            weight_decay = 0.01,
+            lr_scheduler_type = "linear",
             seed = 3407,
+            output_dir = "outputs",
+            dataset_text_field = "text",
+            max_seq_length = 1024,
+            dataset_num_proc = 2,
+            packing = True,
+            packing_strategy = "bfd"
         ),
     )
 
-    # 5. Train
-    print("Starting Teacher Training...")
+    print("Starting Teacher alignment...")
     trainer.train()
 
-    # 6. Save LoRA model
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"Saving model to {output_dir}...")
-    model.save_pretrained(output_dir)
-    tokenizer.save_pretrained(output_dir)
-    print("Done!")
+    print(f"Saving Teacher LoRA adapters to {OUTPUT_DIR}...")
+    model.save_pretrained(OUTPUT_DIR)
+    tokenizer.save_pretrained(OUTPUT_DIR)
+    print("Teacher model successfully aligned and saved!")
 
 if __name__ == "__main__":
     train_teacher()
